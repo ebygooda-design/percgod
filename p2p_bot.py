@@ -45,25 +45,27 @@ HEADERS = {
 }
 
 
-def fetch_ads(trade_type, pay_types=None):
+def fetch_ads(trade_type, pay_types=None, fiat=None, amount=None, quiet=False):
     payload = {
         "asset": ASSET,
-        "fiat": FIAT,
+        "fiat": fiat or FIAT,
         "tradeType": trade_type,
         "page": 1,
         "rows": 20,
         "payTypes": PAY_TYPES if pay_types is None else pay_types,
         "countries": [],
         "publisherType": None,
-        "transAmount": str(AMOUNT_RUB),
         "proMerchantAds": False,
         "shieldMerchantAds": False,
     }
+    amt = AMOUNT_RUB if amount is None else amount
+    if amt:
+        payload["transAmount"] = str(amt)
     r = requests.post(URL, json=payload, headers=HEADERS, timeout=15)
     r.raise_for_status()
     body = r.json()
     ads = body.get("data") or []
-    if not ads:
+    if not ads and not quiet:
         print(f"[{trade_type}] Binance вернул пустой список: {str(body)[:300]}")
     return ads
 
@@ -118,14 +120,21 @@ def diagnose():
             print(f"  пример: цена {a.get('price')}, лимиты {a.get('minSingleTransAmount')}-"
                   f"{a.get('maxSingleTransAmount')}, сделок {u.get('monthOrderCount')}, "
                   f"завершено {u.get('monthFinishRate')}")
-    try:
-        ads = fetch_ads("BUY", pay_types=[])
-        names = sorted({m.get("identifier") for it in ads
-                        for m in ((it.get("adv") or {}).get("tradeMethods") or [])
-                        if m.get("identifier")})
-        print(f"Без фильтра банка объявлений: {len(ads)}; способы оплаты в них: {', '.join(names)}")
-    except Exception as e:
-        print("Проверка без фильтра банка не удалась:", e)
+    print("Проверка с другими параметрами (BUY, 1 страница):")
+    probes = [
+        ("RUB без банка и без суммы", dict(pay_types=[], amount=0)),
+        ("USD без банка и без суммы", dict(pay_types=[], amount=0, fiat="USD")),
+        ("EUR без банка и без суммы", dict(pay_types=[], amount=0, fiat="EUR")),
+    ]
+    for label, kw in probes:
+        try:
+            ads = fetch_ads("BUY", quiet=True, **kw)
+            names = sorted({m.get("identifier") for it in ads
+                            for m in ((it.get("adv") or {}).get("tradeMethods") or [])
+                            if m.get("identifier")})
+            print(f"  {label}: объявлений {len(ads)}" + (f"; оплата: {', '.join(names)}" if names else ""))
+        except Exception as e:
+            print(f"  {label}: ошибка {e}")
 
 
 def get_spread():
