@@ -45,14 +45,14 @@ HEADERS = {
 }
 
 
-def fetch_ads(trade_type):
+def fetch_ads(trade_type, pay_types=None):
     payload = {
         "asset": ASSET,
         "fiat": FIAT,
         "tradeType": trade_type,
         "page": 1,
         "rows": 20,
-        "payTypes": PAY_TYPES,
+        "payTypes": PAY_TYPES if pay_types is None else pay_types,
         "countries": [],
         "publisherType": None,
         "transAmount": str(AMOUNT_RUB),
@@ -61,32 +61,71 @@ def fetch_ads(trade_type):
     }
     r = requests.post(URL, json=payload, headers=HEADERS, timeout=15)
     r.raise_for_status()
-    return r.json().get("data") or []
+    body = r.json()
+    ads = body.get("data") or []
+    if not ads:
+        print(f"[{trade_type}] Binance вернул пустой список: {str(body)[:300]}")
+    return ads
+
+
+def check_offer(item):
+    """Возвращает (объявление, None) если подходит, иначе (None, причина отказа)."""
+    adv = item.get("adv") or {}
+    user = item.get("advertiser") or {}
+    try:
+        offer = {
+            "price": float(adv["price"]),
+            "min": float(adv.get("minSingleTransAmount") or 0),
+            "max": float(adv.get("maxSingleTransAmount") or 0),
+            "orders": int(user.get("monthOrderCount") or 0),
+            "rate": float(user.get("monthFinishRate") or 0),
+            "nick": user.get("nickName") or "?",
+        }
+    except (KeyError, ValueError, TypeError):
+        return None, "непонятный формат"
+    if offer["orders"] < MIN_ORDERS:
+        return None, "мало сделок"
+    if offer["rate"] < MIN_FINISH_RATE:
+        return None, "низкий % завершённых"
+    if not (offer["min"] <= AMOUNT_RUB <= offer["max"]):
+        return None, "не подходит сумма"
+    return offer, None
 
 
 def good_offers(ads):
     """Оставляет только объявления, которые подходят по сумме и по надёжности продавца."""
-    result = []
-    for item in ads:
-        adv = item.get("adv") or {}
-        user = item.get("advertiser") or {}
+    return [o for o, _ in (check_offer(i) for i in ads) if o]
+
+
+def diagnose():
+    print("--- Диагностика ---")
+    print(f"Настройки: банк={PAY_TYPES}, сумма={AMOUNT_RUB:.0f}, "
+          f"мин. сделок={MIN_ORDERS}, мин. % завершённых={MIN_FINISH_RATE}")
+    for tt in ("BUY", "SELL"):
         try:
-            offer = {
-                "price": float(adv["price"]),
-                "min": float(adv.get("minSingleTransAmount") or 0),
-                "max": float(adv.get("maxSingleTransAmount") or 0),
-                "orders": int(user.get("monthOrderCount") or 0),
-                "rate": float(user.get("monthFinishRate") or 0),
-                "nick": user.get("nickName") or "?",
-            }
-        except (KeyError, ValueError, TypeError):
+            ads = fetch_ads(tt)
+        except Exception as e:
+            print(tt, "ошибка:", e)
             continue
-        if offer["orders"] < MIN_ORDERS or offer["rate"] < MIN_FINISH_RATE:
-            continue
-        if not (offer["min"] <= AMOUNT_RUB <= offer["max"]):
-            continue
-        result.append(offer)
-    return result
+        reasons = {}
+        for item in ads:
+            _, why = check_offer(item)
+            reasons[why or "подходит"] = reasons.get(why or "подходит", 0) + 1
+        print(f"{tt}: всего объявлений {len(ads)}; разбор: {reasons}")
+        if ads:
+            u = ads[0].get("advertiser") or {}
+            a = ads[0].get("adv") or {}
+            print(f"  пример: цена {a.get('price')}, лимиты {a.get('minSingleTransAmount')}-"
+                  f"{a.get('maxSingleTransAmount')}, сделок {u.get('monthOrderCount')}, "
+                  f"завершено {u.get('monthFinishRate')}")
+    try:
+        ads = fetch_ads("BUY", pay_types=[])
+        names = sorted({m.get("identifier") for it in ads
+                        for m in ((it.get("adv") or {}).get("tradeMethods") or [])
+                        if m.get("identifier")})
+        print(f"Без фильтра банка объявлений: {len(ads)}; способы оплаты в них: {', '.join(names)}")
+    except Exception as e:
+        print("Проверка без фильтра банка не удалась:", e)
 
 
 def get_spread():
@@ -163,6 +202,7 @@ def check_once(last_alert):
 
     if s is None:
         print("Нет подходящих объявлений. Проверьте PAY_TYPES, сумму и фильтры надёжности.")
+        diagnose()
         return last_alert
 
     print(f"{datetime.now():%H:%M:%S} купить {s['buy']['price']:.2f} / продать {s['sell']['price']:.2f} "
