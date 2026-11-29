@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-P2P-наблюдатель: следит за спредом USDT/RUB на Binance P2P
-и присылает уведомление в Телеграм. Сам ничего не покупает и не продаёт.
+P2P-наблюдатель для Bybit: следит за спредом USDT/RUB и присылает уведомление в Телеграм.
+Сам ничего не покупает и не продаёт.
 
 Настройки можно менять переменными окружения (см. блок SETTINGS).
 Обязательные: BOT_TOKEN и CHAT_ID.
@@ -26,65 +26,72 @@ CHAT_ID = env("CHAT_ID", "")
 ASSET = "USDT"
 FIAT = "RUB"
 AMOUNT_RUB = env("AMOUNT_RUB", 6000, float)      # на какую сумму вы планируете сделку
-PAY_TYPES = [p for p in env("PAY_TYPES", "TinkoffNew").split(",") if p]  # один и тот же банк с обеих сторон
+# Способы оплаты Bybit задаются числовыми ID через запятую, например "14,185".
+# Пусто = любые. Список ID, которые встречаются в объявлениях, печатается в диагностике.
+PAY_TYPES = [p.strip() for p in env("PAY_TYPES", "").split(",") if p.strip()]
 FEE_PERCENT = env("FEE_PERCENT", 0.3, float)     # ваша оценка всех комиссий за круг, в %
-MIN_SPREAD = env("MIN_SPREAD", 1.0, float)       # присылать, если чистый спред >= этого значения, в %
-MIN_ORDERS = env("MIN_ORDERS", 100, int)         # минимум сделок у продавца за месяц
-MIN_FINISH_RATE = env("MIN_FINISH_RATE", 0.95, float)  # минимум доли завершённых сделок (0.95 = 95%)
+MIN_SPREAD = env("MIN_SPREAD", 0.5, float)       # присылать, если чистый спред >= этого значения, в %
+MIN_ORDERS = env("MIN_ORDERS", 100, int)         # минимум сделок у продавца за 30 дней
+MIN_FINISH_RATE = env("MIN_FINISH_RATE", 95.0, float)  # минимум доли завершённых сделок, в %
 CHECK_EVERY = env("CHECK_EVERY", 20, int)        # как часто проверять, секунды
 COOLDOWN = env("COOLDOWN", 600, int)             # не слать уведомления чаще, чем раз в N секунд
 RUN_ONCE = env("RUN_ONCE", "0") == "1"           # 1 = одна проверка и выход (для GitHub Actions)
 LOG_FILE = env("LOG_FILE", "spread_log.csv")
+# Какая сторона Bybit даёт объявления, у которых вы ПОКУПАЕТЕ USDT ("1" или "0").
+# Если в логе «купить» оказывается выше «продать» как раз наоборот от приложения, поменяйте на 0.
+BUY_SIDE = env("BUY_SIDE", "1")
 # --------------------------------------------------------------------
 
-URL = "https://p2p.binance.com/bapi/c2c/v2/friendly/c2c/adv/search"
+SELL_SIDE = "0" if BUY_SIDE == "1" else "1"
+URL = "https://api2.bybit.com/fiat/otc/item/online"
 HEADERS = {
     "Content-Type": "application/json",
-    "Origin": "https://p2p.binance.com",
+    "Origin": "https://www.bybit.com",
+    "Referer": "https://www.bybit.com/",
     "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36",
 }
 
 
-def fetch_ads(trade_type, pay_types=None, fiat=None, amount=None, quiet=False):
+def fetch_ads(side, pay=None, fiat=None, amount=None, quiet=False):
     payload = {
-        "asset": ASSET,
-        "fiat": fiat or FIAT,
-        "tradeType": trade_type,
-        "page": 1,
-        "rows": 20,
-        "payTypes": PAY_TYPES if pay_types is None else pay_types,
-        "countries": [],
-        "publisherType": None,
-        "proMerchantAds": False,
-        "shieldMerchantAds": False,
+        "userId": "",
+        "tokenId": ASSET,
+        "currencyId": fiat or FIAT,
+        "payment": PAY_TYPES if pay is None else pay,
+        "side": side,
+        "size": "20",
+        "page": "1",
+        "amount": "",
+        "authMaker": False,
+        "canTrade": False,
     }
     amt = AMOUNT_RUB if amount is None else amount
     if amt:
-        payload["transAmount"] = str(amt)
+        payload["amount"] = str(int(amt))
     r = requests.post(URL, json=payload, headers=HEADERS, timeout=15)
     r.raise_for_status()
     body = r.json()
-    ads = body.get("data") or []
+    ads = (body.get("result") or {}).get("items") or []
     if not ads and not quiet:
-        print(f"[{trade_type}] Binance вернул пустой список: {str(body)[:300]}")
+        print(f"[side {side}] Bybit вернул пустой список: {str(body)[:300]}")
     return ads
 
 
 def check_offer(item):
     """Возвращает (объявление, None) если подходит, иначе (None, причина отказа)."""
-    adv = item.get("adv") or {}
-    user = item.get("advertiser") or {}
     try:
         offer = {
-            "price": float(adv["price"]),
-            "min": float(adv.get("minSingleTransAmount") or 0),
-            "max": float(adv.get("maxSingleTransAmount") or 0),
-            "orders": int(user.get("monthOrderCount") or 0),
-            "rate": float(user.get("monthFinishRate") or 0),
-            "nick": user.get("nickName") or "?",
+            "price": float(item["price"]),
+            "min": float(item.get("minAmount") or 0),
+            "max": float(item.get("maxAmount") or 0),
+            "orders": int(float(item.get("recentOrderNum") or 0)),
+            "rate": float(item.get("recentExecuteRate") or 0),
+            "nick": item.get("nickName") or "?",
         }
     except (KeyError, ValueError, TypeError):
         return None, "непонятный формат"
+    if 0 < offer["rate"] <= 1:      # на случай, если доля пришла как 0.98, а не 98
+        offer["rate"] *= 100
     if offer["orders"] < MIN_ORDERS:
         return None, "мало сделок"
     if offer["rate"] < MIN_FINISH_RATE:
@@ -95,53 +102,48 @@ def check_offer(item):
 
 
 def good_offers(ads):
-    """Оставляет только объявления, которые подходят по сумме и по надёжности продавца."""
     return [o for o, _ in (check_offer(i) for i in ads) if o]
 
 
 def diagnose():
     print("--- Диагностика ---")
-    print(f"Настройки: банк={PAY_TYPES}, сумма={AMOUNT_RUB:.0f}, "
+    print(f"Настройки: способы оплаты={PAY_TYPES or 'любые'}, сумма={AMOUNT_RUB:.0f}, "
           f"мин. сделок={MIN_ORDERS}, мин. % завершённых={MIN_FINISH_RATE}")
-    for tt in ("BUY", "SELL"):
+    for label, side in (("ПОКУПКА USDT", BUY_SIDE), ("ПРОДАЖА USDT", SELL_SIDE)):
         try:
-            ads = fetch_ads(tt)
+            ads = fetch_ads(side)
         except Exception as e:
-            print(tt, "ошибка:", e)
+            print(f"{label} (side {side}): ошибка {e}")
             continue
         reasons = {}
         for item in ads:
             _, why = check_offer(item)
-            reasons[why or "подходит"] = reasons.get(why or "подходит", 0) + 1
-        print(f"{tt}: всего объявлений {len(ads)}; разбор: {reasons}")
+            key = why or "подходит"
+            reasons[key] = reasons.get(key, 0) + 1
+        prices = [str(i.get("price")) for i in ads[:3]]
+        print(f"{label} (side {side}): объявлений {len(ads)}; разбор: {reasons}; первые цены: {', '.join(prices)}")
         if ads:
-            u = ads[0].get("advertiser") or {}
-            a = ads[0].get("adv") or {}
-            print(f"  пример: цена {a.get('price')}, лимиты {a.get('minSingleTransAmount')}-"
-                  f"{a.get('maxSingleTransAmount')}, сделок {u.get('monthOrderCount')}, "
-                  f"завершено {u.get('monthFinishRate')}")
-    print("Проверка с другими параметрами (BUY, 1 страница):")
-    probes = [
-        ("RUB без банка и без суммы", dict(pay_types=[], amount=0)),
-        ("USD без банка и без суммы", dict(pay_types=[], amount=0, fiat="USD")),
-        ("EUR без банка и без суммы", dict(pay_types=[], amount=0, fiat="EUR")),
-    ]
-    for label, kw in probes:
+            a = ads[0]
+            print(f"  пример: цена {a.get('price')}, лимиты {a.get('minAmount')}-{a.get('maxAmount')}, "
+                  f"сделок {a.get('recentOrderNum')}, завершено {a.get('recentExecuteRate')}")
+    print("Проверка с другими параметрами:")
+    for label, kw in (("RUB без фильтров", dict(pay=[], amount=0)),
+                      ("USD без фильтров", dict(pay=[], amount=0, fiat="USD"))):
         try:
-            ads = fetch_ads("BUY", quiet=True, **kw)
-            names = sorted({m.get("identifier") for it in ads
-                            for m in ((it.get("adv") or {}).get("tradeMethods") or [])
-                            if m.get("identifier")})
-            print(f"  {label}: объявлений {len(ads)}" + (f"; оплата: {', '.join(names)}" if names else ""))
+            ads = fetch_ads(BUY_SIDE, quiet=True, **kw)
+            ids = {}
+            for it in ads:
+                for pid in it.get("payments") or []:
+                    ids[pid] = ids.get(pid, 0) + 1
+            top = ", ".join(f"{k}({v})" for k, v in sorted(ids.items(), key=lambda x: -x[1])[:12])
+            print(f"  {label}: объявлений {len(ads)}" + (f"; ID способов оплаты: {top}" if top else ""))
         except Exception as e:
             print(f"  {label}: ошибка {e}")
 
 
 def get_spread():
-    # tradeType BUY  = объявления, у которых вы ПОКУПАЕТЕ USDT -> берём самую низкую цену
-    # tradeType SELL = объявления, которым вы ПРОДАЁТЕ USDT   -> берём самую высокую цену
-    buys = good_offers(fetch_ads("BUY"))
-    sells = good_offers(fetch_ads("SELL"))
+    buys = good_offers(fetch_ads(BUY_SIDE))      # у кого вы покупаете USDT -> самая низкая цена
+    sells = good_offers(fetch_ads(SELL_SIDE))    # кому вы продаёте USDT   -> самая высокая цена
     if not buys or not sells:
         return None
     buy = min(buys, key=lambda o: o["price"])
@@ -186,9 +188,9 @@ def format_alert(s):
     b, c = s["buy"], s["sell"]
     return (
         f"💰 Спред {s['net']:.2f}% (после комиссий), до комиссий {s['gross']:.2f}%\n\n"
-        f"Купить USDT: {b['price']:.2f} ₽ ({b['nick']}, {b['orders']} сделок, {b['rate']*100:.0f}%)\n"
+        f"Купить USDT: {b['price']:.2f} ₽ ({b['nick']}, {b['orders']} сделок, {b['rate']:.0f}%)\n"
         f"Лимит: {b['min']:.0f}–{b['max']:.0f} ₽\n\n"
-        f"Продать USDT: {c['price']:.2f} ₽ ({c['nick']}, {c['orders']} сделок, {c['rate']*100:.0f}%)\n"
+        f"Продать USDT: {c['price']:.2f} ₽ ({c['nick']}, {c['orders']} сделок, {c['rate']:.0f}%)\n"
         f"Лимит: {c['min']:.0f}–{c['max']:.0f} ₽\n\n"
         f"Проверьте объявления в приложении перед сделкой: цены меняются за секунды."
     )
@@ -199,9 +201,9 @@ def check_once(last_alert):
         s = get_spread()
     except requests.HTTPError as e:
         code = e.response.status_code if e.response is not None else "?"
-        print(f"Ошибка Binance {code}.", end=" ")
+        print(f"Ошибка Bybit {code}.", end=" ")
         if code in (403, 451):
-            print("Похоже, Binance не отвечает с этого IP/сервера (блокировка региона).")
+            print("Похоже, Bybit не отвечает с этого IP/сервера (блокировка региона).")
         else:
             print("Попробую позже.")
         return last_alert
@@ -226,7 +228,7 @@ def check_once(last_alert):
 
 def main():
     if not RUN_ONCE:
-        send(f"✅ Наблюдатель запущен. Слежу за {ASSET}/{FIAT}, порог {MIN_SPREAD}% чистого спреда, "
+        send(f"✅ Наблюдатель запущен. Слежу за {ASSET}/{FIAT} на Bybit, порог {MIN_SPREAD}% чистого спреда, "
              f"сумма {AMOUNT_RUB:.0f} ₽.")
     last_alert = 0.0
     while True:
