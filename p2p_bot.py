@@ -24,8 +24,11 @@ BOT_TOKEN = env("BOT_TOKEN", "")
 CHAT_ID = env("CHAT_ID", "")
 
 ASSET = "USDT"
-FIAT = "RUB"
-AMOUNT_RUB = env("AMOUNT_RUB", 6000, float)      # на какую сумму вы планируете сделку
+FIAT = env("FIAT", "USD")                        # "USD" доллары, "RUB" рубли, "EUR" евро
+# Берутся только объявления, лимиты которых целиком лежат в этом диапазоне (в валюте FIAT):
+# минимум объявления не ниже AMOUNT_MIN и максимум не выше AMOUNT_MAX (по умолчанию 10–1000 USD).
+AMOUNT_MIN = env("AMOUNT_MIN", 1000 if FIAT == "RUB" else 10, float)
+AMOUNT_MAX = env("AMOUNT_MAX", 100000 if FIAT == "RUB" else 1000, float)
 # Способы оплаты Bybit задаются числовыми ID через запятую, например "14,185".
 # Пусто = любые. Список ID, которые встречаются в объявлениях, печатается в диагностике.
 PAY_TYPES = [p.strip() for p in env("PAY_TYPES", "").split(",") if p.strip()]
@@ -36,7 +39,10 @@ MIN_FINISH_RATE = env("MIN_FINISH_RATE", 95.0, float)  # минимум доли
 CHECK_EVERY = env("CHECK_EVERY", 20, int)        # как часто проверять, секунды
 COOLDOWN = env("COOLDOWN", 600, int)             # не слать уведомления чаще, чем раз в N секунд
 RUN_ONCE = env("RUN_ONCE", "0") == "1"           # 1 = одна проверка и выход (для GitHub Actions)
+# Запуск кнопкой Run workflow на GitHub = «покажи сейчас»: бот пришлёт текущее состояние в любом случае.
+MANUAL = os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
 LOG_FILE = env("LOG_FILE", "spread_log.csv")
+PAGES = env("PAGES", 3, int)                     # сколько страниц объявлений (по 20 штук) просматривать
 # Какая сторона Bybit даёт объявления, у которых вы ПОКУПАЕТЕ USDT ("1" или "0").
 # Если в логе «купить» оказывается выше «продать» как раз наоборот от приложения, поменяйте на 0.
 BUY_SIDE = env("BUY_SIDE", "1")
@@ -52,26 +58,31 @@ HEADERS = {
 }
 
 
-def fetch_ads(side, pay=None, fiat=None, amount=None, quiet=False):
-    payload = {
-        "userId": "",
-        "tokenId": ASSET,
-        "currencyId": fiat or FIAT,
-        "payment": PAY_TYPES if pay is None else pay,
-        "side": side,
-        "size": "20",
-        "page": "1",
-        "amount": "",
-        "authMaker": False,
-        "canTrade": False,
-    }
-    amt = AMOUNT_RUB if amount is None else amount
-    if amt:
-        payload["amount"] = str(int(amt))
-    r = requests.post(URL, json=payload, headers=HEADERS, timeout=15)
-    r.raise_for_status()
-    body = r.json()
-    ads = (body.get("result") or {}).get("items") or []
+def fetch_ads(side, pay=None, fiat=None, amount=0, quiet=False):
+    """Скачивает до PAGES страниц объявлений. Фильтр суммы на стороне Bybit по умолчанию выключен,
+    диапазон лимитов проверяем сами в check_offer."""
+    ads = []
+    body = {}
+    for page in range(1, PAGES + 1):
+        payload = {
+            "userId": "",
+            "tokenId": ASSET,
+            "currencyId": fiat or FIAT,
+            "payment": PAY_TYPES if pay is None else pay,
+            "side": side,
+            "size": "20",
+            "page": str(page),
+            "amount": str(int(amount)) if amount else "",
+            "authMaker": False,
+            "canTrade": False,
+        }
+        r = requests.post(URL, json=payload, headers=HEADERS, timeout=15)
+        r.raise_for_status()
+        body = r.json()
+        items = (body.get("result") or {}).get("items") or []
+        ads.extend(items)
+        if len(items) < 20:
+            break
     if not ads and not quiet:
         print(f"[side {side}] Bybit вернул пустой список: {str(body)[:300]}")
     return ads
@@ -96,8 +107,8 @@ def check_offer(item):
         return None, "мало сделок"
     if offer["rate"] < MIN_FINISH_RATE:
         return None, "низкий % завершённых"
-    if not (offer["min"] <= AMOUNT_RUB <= offer["max"]):
-        return None, "не подходит сумма"
+    if offer["min"] < AMOUNT_MIN or offer["max"] > AMOUNT_MAX:
+        return None, "лимиты вне диапазона"
     return offer, None
 
 
@@ -107,7 +118,7 @@ def good_offers(ads):
 
 def diagnose():
     print("--- Диагностика ---")
-    print(f"Настройки: способы оплаты={PAY_TYPES or 'любые'}, сумма={AMOUNT_RUB:.0f}, "
+    print(f"Настройки: способы оплаты={PAY_TYPES or 'любые'}, диапазон={AMOUNT_MIN:.0f}–{AMOUNT_MAX:.0f} {FIAT}, "
           f"мин. сделок={MIN_ORDERS}, мин. % завершённых={MIN_FINISH_RATE}")
     for label, side in (("ПОКУПКА USDT", BUY_SIDE), ("ПРОДАЖА USDT", SELL_SIDE)):
         try:
@@ -142,14 +153,20 @@ def diagnose():
 
 
 def get_spread():
-    buys = good_offers(fetch_ads(BUY_SIDE))      # у кого вы покупаете USDT -> самая низкая цена
-    sells = good_offers(fetch_ads(SELL_SIDE))    # кому вы продаёте USDT   -> самая высокая цена
+    buy_ads = fetch_ads(BUY_SIDE)
+    sell_ads = fetch_ads(SELL_SIDE)
+    buys = good_offers(buy_ads)      # у кого вы покупаете USDT -> самая низкая цена
+    sells = good_offers(sell_ads)    # кому вы продаёте USDT   -> самая высокая цена
     if not buys or not sells:
         return None
     buy = min(buys, key=lambda o: o["price"])
     sell = max(sells, key=lambda o: o["price"])
     gross = (sell["price"] / buy["price"] - 1) * 100
-    return {"buy": buy, "sell": sell, "gross": gross, "net": gross - FEE_PERCENT}
+    ids = {}
+    for it in buy_ads + sell_ads:
+        for pid in it.get("payments") or []:
+            ids[pid] = ids.get(pid, 0) + 1
+    return {"buy": buy, "sell": sell, "gross": gross, "net": gross - FEE_PERCENT, "ids": ids}
 
 
 def send(text):
@@ -188,10 +205,10 @@ def format_alert(s):
     b, c = s["buy"], s["sell"]
     return (
         f"💰 Спред {s['net']:.2f}% (после комиссий), до комиссий {s['gross']:.2f}%\n\n"
-        f"Купить USDT: {b['price']:.2f} ₽ ({b['nick']}, {b['orders']} сделок, {b['rate']:.0f}%)\n"
-        f"Лимит: {b['min']:.0f}–{b['max']:.0f} ₽\n\n"
-        f"Продать USDT: {c['price']:.2f} ₽ ({c['nick']}, {c['orders']} сделок, {c['rate']:.0f}%)\n"
-        f"Лимит: {c['min']:.0f}–{c['max']:.0f} ₽\n\n"
+        f"Купить USDT: {b['price']:.2f} {FIAT} ({b['nick']}, {b['orders']} сделок, {b['rate']:.0f}%)\n"
+        f"Лимит: {b['min']:.0f}–{b['max']:.0f} {FIAT}\n\n"
+        f"Продать USDT: {c['price']:.2f} {FIAT} ({c['nick']}, {c['orders']} сделок, {c['rate']:.0f}%)\n"
+        f"Лимит: {c['min']:.0f}–{c['max']:.0f} {FIAT}\n\n"
         f"Проверьте объявления в приложении перед сделкой: цены меняются за секунды."
     )
 
@@ -214,12 +231,19 @@ def check_once(last_alert):
     if s is None:
         print("Нет подходящих объявлений. Проверьте PAY_TYPES, сумму и фильтры надёжности.")
         diagnose()
+        if MANUAL:
+            send("🔎 Ручная проверка: подходящих объявлений не нашлось. Подробности в логе запуска на GitHub.")
         return last_alert
 
     print(f"{datetime.now():%H:%M:%S} купить {s['buy']['price']:.2f} / продать {s['sell']['price']:.2f} "
           f"/ спред {s['gross']:.2f}% (чистый {s['net']:.2f}%)")
+    top = ", ".join(f"{k}({v})" for k, v in sorted(s["ids"].items(), key=lambda x: -x[1])[:10])
+    print(f"ID способов оплаты в объявлениях: {top}")
     log_row(s)
 
+    if MANUAL:
+        send("🔎 Ручная проверка\n\n" + format_alert(s))
+        return time.time()
     if s["net"] >= MIN_SPREAD and time.time() - last_alert >= COOLDOWN:
         send(format_alert(s))
         return time.time()
@@ -229,7 +253,7 @@ def check_once(last_alert):
 def main():
     if not RUN_ONCE:
         send(f"✅ Наблюдатель запущен. Слежу за {ASSET}/{FIAT} на Bybit, порог {MIN_SPREAD}% чистого спреда, "
-             f"сумма {AMOUNT_RUB:.0f} ₽.")
+             f"диапазон {AMOUNT_MIN:.0f}–{AMOUNT_MAX:.0f} {FIAT}.")
     last_alert = 0.0
     while True:
         last_alert = check_once(last_alert)
