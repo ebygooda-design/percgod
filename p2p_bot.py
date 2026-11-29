@@ -27,8 +27,9 @@ ASSET = "USDT"
 FIAT = env("FIAT", "USD")                        # "USD" доллары, "RUB" рубли, "EUR" евро
 # Берутся только объявления, лимиты которых целиком лежат в этом диапазоне (в валюте FIAT):
 # минимум объявления не ниже AMOUNT_MIN и максимум не выше AMOUNT_MAX (по умолчанию 10–1000 USD).
-AMOUNT_MIN = env("AMOUNT_MIN", 1000 if FIAT == "RUB" else 10, float)
-AMOUNT_MAX = env("AMOUNT_MAX", 100000 if FIAT == "RUB" else 1000, float)
+AMOUNT_MIN = env("AMOUNT_MIN", 100 if FIAT == "RUB" else 2, float)
+AMOUNT_MAX = env("AMOUNT_MAX", 1000000 if FIAT == "RUB" else 8130
+                 , float)
 # Способы оплаты Bybit задаются числовыми ID через запятую, например "14,185".
 # Пусто = любые. Список ID, которые встречаются в объявлениях, печатается в диагностике.
 PAY_TYPES = [p.strip() for p in env("PAY_TYPES", "").split(",") if p.strip()]
@@ -138,8 +139,8 @@ def diagnose():
             print(f"  пример: цена {a.get('price')}, лимиты {a.get('minAmount')}-{a.get('maxAmount')}, "
                   f"сделок {a.get('recentOrderNum')}, завершено {a.get('recentExecuteRate')}")
     print("Проверка с другими параметрами:")
-    for label, kw in (("RUB без фильтров", dict(pay=[], amount=0)),
-                      ("USD без фильтров", dict(pay=[], amount=0, fiat="USD"))):
+    for label, kw in (("RUB без фильтров", dict(pay=[], amount=0, fiat="RUB")),
+                  ("USD без фильтров", dict(pay=[], amount=0, fiat="USD"))):
         try:
             ads = fetch_ads(BUY_SIDE, quiet=True, **kw)
             ids = {}
